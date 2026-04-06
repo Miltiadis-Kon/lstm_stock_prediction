@@ -6,3 +6,4 @@ yfinance
 pandas_ta
 scikit-learn
 huggingface_hub
+joblib

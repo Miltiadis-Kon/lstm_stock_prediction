@@ -1,25 +1,44 @@
 """
 train.py — End-to-end training orchestrator.
 
-Usage:
-    python -m src.ml_training.train
-    python -m src.ml_training.train --ticker MSFT --index SPY --epochs 20
+─────────────────────────────────────────────────────────────────
+Usage examples:
+─────────────────────────────────────────────────────────────────
 
+# 5-min data (last 60 days, yfinance default)
+python -m src.ml_training.train --ticker AAPL --index QQQ
+
+# Daily candles, multi-year history via yfinance date range
+python -m src.ml_training.train --ticker AAPL --index SPY \\
+    --interval 1d --start 2018-01-01 --end 2024-12-31 --epochs 50
+
+# Hourly candles, last 2 years
+python -m src.ml_training.train --ticker MSFT --index QQQ \\
+    --interval 1h --days 730 --epochs 30
+
+# Custom CSV files (any interval, any length — see data.py for format)
+python -m src.ml_training.train --ticker AAPL --index SPY \\
+    --target-csv data/AAPL_daily.csv --index-csv data/SPY_daily.csv \\
+    --epochs 50
+
+─────────────────────────────────────────────────────────────────
 Saved artifacts (inside --output-dir, default: artifacts/):
-    TradingLSTM/          → model weights + config (HuggingFace Hub format)
+─────────────────────────────────────────────────────────────────
+    TradingLSTM/          → model weights (pytorch_model.pt) + config.json
     scalers.joblib        → dict of fitted sklearn scalers:
                               'minmax'   → MinMaxScaler  (bounded indicators)
                               'standard' → StandardScaler (MACD, ATR, volume)
                               'target'   → StandardScaler (target log return)
 
-At inference time load with:
+At inference time:
     from src.ml_training.model import TradingLSTM
     import joblib, torch
 
     model   = TradingLSTM.from_pretrained("artifacts/TradingLSTM")
     scalers = joblib.load("artifacts/scalers.joblib")
-    # inverse-transform predictions:
-    raw_pred = scalers['target'].inverse_transform(model(x).detach().numpy())
+    # inverse-transform predictions back to real log-return space:
+    pred_scaled = model(x).detach().numpy()
+    pred_real   = scalers['target'].inverse_transform(pred_scaled)
 """
 
 from __future__ import annotations
@@ -57,15 +76,24 @@ logger = logging.getLogger(__name__)
 def train_pipeline(
     target_ticker: str = "AAPL",
     index_ticker: str = "QQQ",
-    days: int = 60,
+    # ── Data source ────────────────────────────────────────────
+    start: str | None = None,
+    end: str | None = None,
+    days: int | None = 60,
+    interval: str = "5m",
+    target_csv: str | None = None,
+    index_csv: str | None = None,
+    # ── Model hyper-parameters ─────────────────────────────────
     lookback: int = 60,
     train_ratio: float = 0.80,
     hidden_dim: int = 64,
     num_layers: int = 2,
     dropout: float = 0.2,
+    # ── Training ───────────────────────────────────────────────
     epochs: int = 10,
     batch_size: int = 64,
     lr: float = 1e-3,
+    # ── Output ─────────────────────────────────────────────────
     output_dir: str = "artifacts",
     device: str | None = None,
 ) -> None:
@@ -75,20 +103,7 @@ def train_pipeline(
     The chronological 80/20 split is applied BEFORE fitting any scaler so that
     test-set statistics never leak into the training scalers.
 
-    Args:
-        target_ticker: Stock ticker to predict (e.g. 'AAPL').
-        index_ticker:  Benchmark ticker (e.g. 'QQQ').
-        days:          Days of 5-min history to fetch (yfinance max = 60).
-        lookback:      Candles per input window fed to the LSTM.
-        train_ratio:   Fraction of rows used for training (chronological).
-        hidden_dim:    LSTM hidden units.
-        num_layers:    Stacked LSTM layers.
-        dropout:       Inter-layer dropout (ignored when num_layers == 1).
-        epochs:        Training epochs.
-        batch_size:    DataLoader batch size.
-        lr:            Adam learning rate.
-        output_dir:    Directory for saved model + scalers.
-        device:        'cuda', 'mps', or 'cpu'. Auto-detected if None.
+    See module docstring for CLI usage examples and CSV format specification.
     """
     # ── Device selection ──────────────────────────────────────
     if device is None:
@@ -102,8 +117,16 @@ def train_pipeline(
     logger.info("Using device: %s", dev)
 
     # ── 1. Fetch & align ──────────────────────────────────────
-    logger.info("Fetching %s vs %s (%dd, 5-min) …", target_ticker, index_ticker, days)
-    df_raw = fetch_and_align_data(target_ticker, index_ticker, days=days)
+    df_raw = fetch_and_align_data(
+        target_ticker,
+        index_ticker,
+        start=start,
+        end=end,
+        days=days,
+        interval=interval,
+        target_csv=target_csv,
+        index_csv=index_csv,
+    )
 
     # ── 2. Feature engineering ────────────────────────────────
     logger.info("Engineering features …")
@@ -118,25 +141,18 @@ def train_pipeline(
 
     # ── 4. Scale — fit ONLY on train data ─────────────────────
     logger.info("Scaling (fit on train) …")
-    train_scaled, scalers = scale_data(train_df, target_col="Target_Log_Return")
+    train_scaled, scalers = scale_data(train_df, target_col="Target")
 
-    # Apply the same (already-fitted) scalers to the test split
-    from src.ml_training.data import MINMAX_FEATURES, PRICE_INDICATOR_FEATURES, VOLUME_FEATURES
+    # Apply the same fitted scaler to test — transform only, no re-fit
     test_scaled = test_df.copy()
-    mm_cols  = [c for c in MINMAX_FEATURES if c in test_scaled.columns]
-    std_cols = [c for c in PRICE_INDICATOR_FEATURES + VOLUME_FEATURES if c in test_scaled.columns]
-    if mm_cols:
-        test_scaled[mm_cols]  = scalers["minmax"].transform(test_df[mm_cols])
-    if std_cols:
-        test_scaled[std_cols] = scalers["standard"].transform(test_df[std_cols])
-    test_scaled[["Target_Log_Return"]] = scalers["target"].transform(
-        test_df[["Target_Log_Return"]]
-    )
+    test_scaled[test_df.columns] = scalers["minmax"].transform(test_df)
 
     # ── 5. PyTorch Datasets & DataLoaders ─────────────────────
-    train_dataset = FinancialDataset(train_scaled, lookback=lookback)
-    test_dataset  = FinancialDataset(test_scaled,  lookback=lookback)
+    train_dataset = FinancialDataset(train_scaled, lookback=lookback, target_col="Target")
+    test_dataset  = FinancialDataset(test_scaled,  lookback=lookback, target_col="Target")
 
+    # shuffle=True is safe here: windows are independently sampled from the
+    # training portion, and there's no future-data leakage between windows.
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     test_loader  = DataLoader(test_dataset,  batch_size=batch_size, shuffle=False)
 
@@ -145,7 +161,7 @@ def train_pipeline(
         len(train_dataset), len(test_dataset),
     )
 
-    # ── 6. Model, loss, optimizer ─────────────────────────────
+    # ── 6. Model ──────────────────────────────────────────────
     input_dim = train_dataset.features.shape[1]
     model = TradingLSTM(
         input_dim=input_dim,
@@ -153,8 +169,11 @@ def train_pipeline(
         num_layers=num_layers,
         dropout=dropout,
     ).to(dev)
-    logger.info("Model input_dim=%d | params=%d", input_dim,
-                sum(p.numel() for p in model.parameters()))
+    logger.info(
+        "TradingLSTM  input_dim=%d  hidden=%d  layers=%d  params=%d",
+        input_dim, hidden_dim, num_layers,
+        sum(p.numel() for p in model.parameters()),
+    )
 
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
@@ -162,18 +181,18 @@ def train_pipeline(
     # ── 7. Training loop ──────────────────────────────────────
     logger.info("Training for %d epochs …", epochs)
     for epoch in range(1, epochs + 1):
+        # ── Train ──
         model.train()
         train_loss = 0.0
         for X_batch, y_batch in train_loader:
             X_batch, y_batch = X_batch.to(dev), y_batch.to(dev)
             optimizer.zero_grad()
-            preds = model(X_batch)
-            loss  = criterion(preds, y_batch)
+            loss = criterion(model(X_batch), y_batch)
             loss.backward()
             optimizer.step()
             train_loss += loss.item()
 
-        # ── Validation pass (no gradient) ─────────────────────
+        # ── Validate ──
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
@@ -185,7 +204,7 @@ def train_pipeline(
             "Epoch %3d/%d  train_loss=%.6f  val_loss=%.6f",
             epoch, epochs,
             train_loss / max(len(train_loader), 1),
-            val_loss  / max(len(test_loader),  1),
+            val_loss   / max(len(test_loader),  1),
         )
 
     # ── 8. Persist artifacts ──────────────────────────────────
@@ -208,16 +227,56 @@ def train_pipeline(
 # ──────────────────────────────────────────────────────────────
 
 def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train the intraday LSTM pipeline.")
-    p.add_argument("--ticker",      default="AAPL",      help="Target ticker (default: AAPL)")
-    p.add_argument("--index",       default="QQQ",       help="Benchmark ticker (default: QQQ)")
-    p.add_argument("--days",        type=int, default=60, help="Days of 5-min history")
-    p.add_argument("--lookback",    type=int, default=60, help="Candles per LSTM window")
-    p.add_argument("--epochs",      type=int, default=10, help="Training epochs")
-    p.add_argument("--batch-size",  type=int, default=64, help="DataLoader batch size")
-    p.add_argument("--lr",          type=float, default=1e-3, help="Adam learning rate")
-    p.add_argument("--output-dir",  default="artifacts",  help="Where to save model + scalers")
-    p.add_argument("--device",      default=None,         help="cuda / mps / cpu (auto if omitted)")
+    p = argparse.ArgumentParser(
+        description="Train the intraday LSTM pipeline.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    # ── Tickers ────────────────────────────────────────────────
+    g = p.add_argument_group("Tickers")
+    g.add_argument("--ticker",      default="AAPL", help="Target stock ticker")
+    g.add_argument("--index",       default="QQQ",  help="Benchmark index ticker")
+
+    # ── Data source ────────────────────────────────────────────
+    g = p.add_argument_group(
+        "Data source",
+        "Use --start/--end (or --days) to fetch from yfinance, "
+        "or --target-csv/--index-csv to load local CSV files.",
+    )
+    g.add_argument("--interval",    default="5m",
+                   help="Candle interval: 5m | 1h | 1d | ... (yfinance notation)")
+    g.add_argument("--start",       default=None,
+                   help="Start date YYYY-MM-DD (enables multi-year history)")
+    g.add_argument("--end",         default=None,
+                   help="End date YYYY-MM-DD")
+    g.add_argument("--days",        type=int, default=60,
+                   help="Look-back days when --start/--end not given "
+                        "(5m limit=60, 1h limit=730, 1d=unlimited)")
+    g.add_argument("--target-csv",  default=None, metavar="PATH",
+                   help="CSV file for target ticker (overrides yfinance)")
+    g.add_argument("--index-csv",   default=None, metavar="PATH",
+                   help="CSV file for benchmark ticker (overrides yfinance)")
+
+    # ── Model ──────────────────────────────────────────────────
+    g = p.add_argument_group("Model hyper-parameters")
+    g.add_argument("--lookback",    type=int,   default=60,   help="LSTM sequence length (candles)")
+    g.add_argument("--hidden-dim",  type=int,   default=64,   help="LSTM hidden units")
+    g.add_argument("--num-layers",  type=int,   default=2,    help="Stacked LSTM layers")
+    g.add_argument("--dropout",     type=float, default=0.2,  help="Inter-layer dropout")
+
+    # ── Training ───────────────────────────────────────────────
+    g = p.add_argument_group("Training")
+    g.add_argument("--epochs",      type=int,   default=10,   help="Training epochs")
+    g.add_argument("--batch-size",  type=int,   default=64,   help="DataLoader batch size")
+    g.add_argument("--lr",          type=float, default=1e-3, help="Adam learning rate")
+    g.add_argument("--train-ratio", type=float, default=0.80, help="Chronological train split")
+
+    # ── Output ─────────────────────────────────────────────────
+    g = p.add_argument_group("Output")
+    g.add_argument("--output-dir",  default="artifacts", help="Where to save model + scalers")
+    g.add_argument("--device",      default=None,
+                   help="Force device: cuda | mps | cpu (auto-detected if omitted)")
+
     return p.parse_args()
 
 
@@ -226,8 +285,17 @@ if __name__ == "__main__":
     train_pipeline(
         target_ticker=args.ticker,
         index_ticker=args.index,
+        start=args.start,
+        end=args.end,
         days=args.days,
+        interval=args.interval,
+        target_csv=args.target_csv,
+        index_csv=args.index_csv,
         lookback=args.lookback,
+        hidden_dim=args.hidden_dim,
+        num_layers=args.num_layers,
+        dropout=args.dropout,
+        train_ratio=args.train_ratio,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,

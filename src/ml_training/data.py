@@ -2,17 +2,39 @@
 data.py — Data Acquisition, Feature Engineering, Scaling, and Dataset.
 
 Pipeline flow:
-  1. fetch_and_align_data()  → raw OHLCV merged on timestamps
-  2. engineer_features()     → stationary indicators; raw price columns removed
-  3. scale_data()            → MinMaxScaler for indicators, StandardScaler for volume
+  1. load_ohlcv()            → load a single OHLCV series (yfinance OR CSV)
+  2. fetch_and_align_data()  → load both tickers, inner-join, compute LRS
+  3. engineer_features()     → stationary indicators; raw price columns removed
+  4. scale_data()            → MinMaxScaler for indicators, StandardScaler for volume
                                and target Log Return
-  4. FinancialDataset        → memory-efficient on-the-fly windowing (lookback=60)
+  5. FinancialDataset        → memory-efficient on-the-fly windowing
+
+─────────────────────────────────────────────────────────────────
+Expected CSV format (when using --target-csv / --index-csv):
+─────────────────────────────────────────────────────────────────
+The CSV must have at minimum these five columns (any case):
+    Open, High, Low, Close, Volume
+
+The timestamp must be either:
+  • The first column (any name), parsed as datetime, OR
+  • A column named "Datetime" or "Date"
+
+Example (yfinance export):
+    Datetime,Open,High,Low,Close,Volume
+    2023-01-03 09:30:00-05:00,125.02,125.35,124.89,125.07,1234567
+    2023-01-03 09:35:00-05:00,125.08,125.40,124.95,125.22,987654
+    ...
+
+The interval / frequency is detected automatically from the timestamps, so the same
+CSV format works for 5-minute, hourly, daily, or any other granularity.
+─────────────────────────────────────────────────────────────────
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Dict, Tuple
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -24,47 +46,168 @@ from torch.utils.data import Dataset
 
 logger = logging.getLogger(__name__)
 
+
 # ──────────────────────────────────────────────────────────────
-# 1. Data Acquisition & Alignment
+# 1. Single-series loader  (yfinance  OR  CSV)
+# ──────────────────────────────────────────────────────────────
+
+def load_ohlcv(
+    ticker: str,
+    *,
+    csv_path: Optional[str] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    days: Optional[int] = None,
+    interval: str = "5m",
+) -> pd.DataFrame:
+    """
+    Load a single OHLCV time-series from yfinance or a CSV file.
+
+    Priority logic:
+      1. If ``csv_path`` is provided → load from file (ticker name used for logging only).
+      2. Else if ``start`` / ``end`` are given → yf.download(start=..., end=...).
+      3. Else if ``days`` is given → yf.download(period="{days}d").
+      4. Else default to ``period="60d"`` (yfinance 5-min limit).
+
+    Args:
+        ticker:   Ticker label (used for logging and column naming).
+        csv_path: Optional path to a CSV file (see module docstring for format).
+        start:    Optional start date string, e.g. ``"2020-01-01"``.
+        end:      Optional end date string, e.g. ``"2024-12-31"``.
+        days:     Optional look-back window in calendar days (used only when
+                  start/end are not specified).
+        interval: yfinance interval string, e.g. ``"5m"``, ``"1h"``, ``"1d"``.
+                  Ignored when loading from CSV (frequency is inferred).
+
+    Returns:
+        pd.DataFrame with a DatetimeIndex and columns:
+            Open, High, Low, Close, Volume  (standardised capitalisation).
+    """
+    if csv_path:
+        logger.info("Loading %s from CSV: %s", ticker, csv_path)
+        df = _load_csv(csv_path)
+    else:
+        if start and end:
+            logger.info(
+                "Downloading %s via yfinance  interval=%s  %s → %s",
+                ticker, interval, start, end,
+            )
+            df = yf.download(
+                ticker, start=start, end=end,
+                interval=interval, auto_adjust=True, progress=False,
+            )
+        else:
+            period = f"{days}d" if days else "60d"
+            logger.info(
+                "Downloading %s via yfinance  interval=%s  period=%s",
+                ticker, interval, period,
+            )
+            df = yf.download(
+                ticker, period=period,
+                interval=interval, auto_adjust=True, progress=False,
+            )
+
+        # yfinance sometimes returns a MultiIndex (ticker, field) — flatten it
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+    _validate_ohlcv(df, source=csv_path or ticker)
+    logger.info("Loaded %d rows for %s", len(df), ticker)
+    return df
+
+
+def _load_csv(path: str) -> pd.DataFrame:
+    """
+    Load an OHLCV CSV into a DataFrame with a DatetimeIndex.
+
+    Accepts any CSV where the datetime is the first column or a column named
+    'Datetime' or 'Date'. Column names are normalised to title-case so that
+    'open', 'OPEN', 'Open' all map to 'Open'.
+    """
+    df = pd.read_csv(path)
+
+    # Normalise column names to title-case
+    df.columns = [c.strip().title() for c in df.columns]
+
+    # Identify the datetime column
+    dt_candidates = [c for c in df.columns if c in ("Datetime", "Date", "Timestamp", "Time")]
+    if dt_candidates:
+        dt_col = dt_candidates[0]
+    else:
+        dt_col = df.columns[0]   # assume first column is the timestamp
+
+    df[dt_col] = pd.to_datetime(df[dt_col], utc=True)
+    df = df.set_index(dt_col).sort_index()
+    df.index.name = "Datetime"
+    return df
+
+
+def _validate_ohlcv(df: pd.DataFrame, source: str) -> None:
+    """Raise a clear error if required OHLCV columns are missing."""
+    required = {"Open", "High", "Low", "Close", "Volume"}
+    missing  = required - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"OHLCV data from '{source}' is missing columns: {missing}. "
+            f"Found: {list(df.columns)}"
+        )
+    if df.empty:
+        raise ValueError(f"No data returned from '{source}'. Check ticker / date range.")
+
+
+# ──────────────────────────────────────────────────────────────
+# 2. Dual-series fetch + alignment
 # ──────────────────────────────────────────────────────────────
 
 def fetch_and_align_data(
     target_ticker: str,
     index_ticker: str,
-    days: int = 60,
+    *,
+    # ── yfinance options ──────────────────────────────────────
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    days: Optional[int] = 60,
+    interval: str = "5m",
+    # ── CSV overrides ─────────────────────────────────────────
+    target_csv: Optional[str] = None,
+    index_csv: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Fetch 5-minute OHLCV data for both tickers and return a merged DataFrame.
+    Load OHLCV data for a target stock and a benchmark index, align their
+    timestamps via an inner join, and compute the Log Relative Strength.
 
-    Steps:
-      - Download up to `days` days of 5-min data for target and benchmark.
-      - Inner-join on timestamps to guarantee exact alignment.
-      - Forward-fill residual NaNs produced by the merge.
-      - Compute Log Relative Strength: ln(target_close / index_close).
+    Data source (same logic applied independently to each ticker):
+      • If ``*_csv`` is provided → load from CSV file.
+      • Else if ``start`` / ``end`` are given → yf.download with date range.
+      • Else → yf.download with ``period="{days}d"``.
 
     Args:
-        target_ticker: Ticker symbol for the stock to predict (e.g. 'AAPL').
-        index_ticker:  Benchmark ticker symbol (e.g. 'QQQ').
-        days:          Number of calendar days of history to fetch (max 60 for 5-min).
+        target_ticker: Symbol for the stock to predict (e.g. ``"AAPL"``).
+        index_ticker:  Benchmark symbol (e.g. ``"QQQ"`` or ``"SPY"``).
+        start:         Start date string (``"YYYY-MM-DD"``). Works with any interval.
+        end:           End date string  (``"YYYY-MM-DD"``).
+        days:          Calendar-day look-back (used only when start/end absent).
+                       yfinance limits: 5m→60d, 1h→730d, 1d→unlimited.
+        interval:      Candle size: ``"5m"`` | ``"1h"`` | ``"1d"`` | etc.
+        target_csv:    Path to CSV file for the target ticker (overrides yfinance).
+        index_csv:     Path to CSV file for the benchmark (overrides yfinance).
 
     Returns:
         pd.DataFrame with columns:
             Open, High, Low, Close_target, Volume_target,
             Close_index, Volume_index, Log_Relative_Strength
     """
-    period = f"{days}d"
-    logger.info("Downloading %s (%s, 5-min) …", target_ticker, period)
-    target_df = yf.download(target_ticker, period=period, interval="5m", auto_adjust=True)
+    # Load each series independently
+    target_df = load_ohlcv(
+        target_ticker, csv_path=target_csv,
+        start=start, end=end, days=days, interval=interval,
+    )
+    index_df = load_ohlcv(
+        index_ticker, csv_path=index_csv,
+        start=start, end=end, days=days, interval=interval,
+    )
 
-    logger.info("Downloading %s (%s, 5-min) …", index_ticker, period)
-    index_df = yf.download(index_ticker, period=period, interval="5m", auto_adjust=True)
-
-    # Flatten multi-level columns that yfinance sometimes returns
-    for df in (target_df, index_df):
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-
-    # Select and rename to avoid collisions after merge
+    # Rename to avoid column collisions after merge
     target_cols = target_df[["Open", "High", "Low", "Close", "Volume"]].rename(
         columns={"Close": "Close_target", "Volume": "Volume_target"}
     )
@@ -72,7 +215,7 @@ def fetch_and_align_data(
         columns={"Close": "Close_index", "Volume": "Volume_index"}
     )
 
-    # Inner join — only keep candles where BOTH tickers have a value
+    # Inner join — only keep timestamps present in BOTH series
     df = pd.merge(
         target_cols,
         index_cols,
@@ -81,10 +224,17 @@ def fetch_and_align_data(
         how="inner",
     )
 
-    # Forward-fill any internal gaps (e.g. brief data feed outages)
+    if df.empty:
+        raise ValueError(
+            "After inner-joining target and index the DataFrame is empty. "
+            "Check that both data sources cover the same date range."
+        )
+
+    # Forward-fill any residual gaps (brief outages, early/late close days)
     df.ffill(inplace=True)
 
-    # Log Relative Strength: maintains log-normal consistency with the target
+    # Log Relative Strength = ln(P_stock / P_index)
+    # Keeps log-normal distribution consistent with the Log Return target.
     df["Log_Relative_Strength"] = np.log(df["Close_target"] / df["Close_index"])
 
     logger.info("Aligned dataset: %d rows, %d columns", len(df), len(df.columns))
@@ -97,70 +247,61 @@ def fetch_and_align_data(
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Compute all technical indicators and the prediction target, then drop raw prices.
+    Compute technical indicators and the prediction target.
 
-    Indicator groups:
-      Momentum   : RSI(14), MACD(12,26,9)
-      Volatility : ATR(14), Bollinger Bands %B(20), Rolling Volatility(20)
-      Volume     : OBV, Volume SMA(20)
-      Statistical: Log Return of Close, Rolling Volatility of Log Returns
-      Relative   : Log_Relative_Strength (already in df)
-
-    Target:
-      Target_Log_Return = ln(Close_t / Close_{t-1})  — the NEXT candle's return
-      (shifted back by 1 so that row i contains the return FOR candle i)
+    Design follows the LSTM_CodeTrading_1.ipynb notebook approach:
+      • Raw OHLC prices are KEPT as features (they are scaled, not log-transformed).
+      • EMA trend indicators (fast/medium/slow) replace MACD for cleaner signals.
+      • RSI(15) for momentum.
+      • Target = next candle's (Close - Open) price deviation.
+          - Positive → next candle closes above its open (bullish).
+          - Negative → next candle closes below its open (bearish).
+      • TargetClass = binary label (1 if Target > 0) — stored for optional
+        classification use but NOT fed to the regressor.
+      • Log_Relative_Strength is kept as an extra feature (our enhancement
+        over the original notebook).
 
     Args:
         df: Output of fetch_and_align_data().
 
     Returns:
-        pd.DataFrame with raw price/volume columns removed and NaN rows dropped.
+        pd.DataFrame ready for scale_data(), with columns:
+            Open, High, Low, Close_target, RSI_15,
+            EMA_20, EMA_100, EMA_150,
+            Log_Relative_Strength,
+            Target              ← next candle Close - Open  (regression target)
+            TargetClass         ← 1/0 binary label (kept for reference)
     """
     df = df.copy()
 
     close = df["Close_target"]
-    high = df["High"]
-    low = df["Low"]
-    volume = df["Volume_target"]
+    open_ = df["Open"]
 
     # ── Momentum ──────────────────────────────────────────────
-    df["RSI_14"] = ta.rsi(close, length=14)
+    df["RSI_15"] = ta.rsi(close, length=15)
 
-    macd_df = ta.macd(close, fast=12, slow=26, signal=9)
-    # pandas_ta returns columns: MACD_12_26_9, MACDh_12_26_9, MACDs_12_26_9
-    df = pd.concat([df, macd_df], axis=1)
+    # ── Trend (EMA family, matching notebook lengths) ──────────
+    df["EMA_20"]  = ta.ema(close, length=20)
+    df["EMA_100"] = ta.ema(close, length=100)
+    df["EMA_150"] = ta.ema(close, length=150)
 
-    # ── Volatility ────────────────────────────────────────────
-    df["ATR_14"] = ta.atr(high=high, low=low, close=close, length=14)
+    # ── Target: next-candle price deviation (Close - Open) ─────
+    # shift(-1): row i holds the deviation FOR candle i+1
+    df["Target"]      = (close - open_).shift(-1)
+    df["TargetClass"] = (df["Target"] > 0).astype(int)
 
-    bb = ta.bbands(close, length=20)
-    # pandas_ta returns: BBL_, BBM_, BBU_, BBB_, BBP_  (we want %B = BBP)
-    bbp_col = [c for c in bb.columns if c.startswith("BBP")]
-    if bbp_col:
-        df["BB_PCT_B"] = bb[bbp_col[0]]
+    # ── Drop columns not used as model input ───────────────────
+    # Keep: Open, High, Low, Close_target, RSI_15, EMA_20/100/150,
+    #        Log_Relative_Strength, Target, TargetClass
+    # Drop: raw index price, volume columns
+    drop_cols = ["Close_index", "Volume_target", "Volume_index"]
+    df.drop(columns=drop_cols, inplace=True, errors="ignore")
 
-    # ── Volume ────────────────────────────────────────────────
-    df["OBV"] = ta.obv(close=close, volume=volume)
-    df["Volume_SMA_20"] = ta.sma(volume, length=20)
-
-    # ── Statistical ───────────────────────────────────────────
-    log_returns = np.log(close / close.shift(1))
-    df["Log_Return"] = log_returns
-    df["Rolling_Vol_20"] = log_returns.rolling(20).std()
-
-    # ── Target (next-candle log return) ───────────────────────
-    # shift(-1): row i holds the return of candle i+1 (what we're predicting)
-    df["Target_Log_Return"] = log_returns.shift(-1)
-
-    # ── Drop raw price & volume columns ───────────────────────
-    raw_cols = ["Open", "High", "Low", "Close_target", "Close_index",
-                "Volume_target", "Volume_index"]
-    df.drop(columns=raw_cols, inplace=True, errors="ignore")
-
-    # Drop any row that has a NaN (warm-up periods, last row with shifted target)
+    # Drop warm-up NaN rows (EMA_150 needs 150 rows) + the last row
+    # whose Target is NaN (shift(-1) on the final candle)
     df.dropna(inplace=True)
 
-    logger.info("Feature matrix: %d rows × %d features", len(df), len(df.columns))
+    logger.info("Feature matrix: %d rows × %d columns", len(df), len(df.columns))
     return df
 
 
@@ -168,81 +309,58 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
 # 3. Scaling
 # ──────────────────────────────────────────────────────────────
 
-# Column groups for scaling strategy
-# MinMaxScaler(0,1)  → price-derived / bounded indicators
-MINMAX_FEATURES = [
-    "RSI_14",
-    "BB_PCT_B",
-    "Log_Relative_Strength",
-    "Log_Return",
-    "Rolling_Vol_20",
-]
-
-# Standard columns that are price-derived but unbounded (MACD family, ATR)
-PRICE_INDICATOR_FEATURES = [
-    "MACD_12_26_9",
-    "MACDh_12_26_9",
-    "MACDs_12_26_9",
-    "ATR_14",
-]
-
-# StandardScaler → volume-based features (heavy right skew)
-VOLUME_FEATURES = [
-    "OBV",
-    "Volume_SMA_20",
-]
+# These lists are kept for backward-compat imports; the new scale_data
+# applies a SINGLE MinMaxScaler across all numeric columns (including the
+# target), mirroring the notebook approach.  They are no longer used
+# internally but callers that import them won't break.
+MINMAX_FEATURES: list = []
+PRICE_INDICATOR_FEATURES: list = []
+VOLUME_FEATURES: list = []
 
 
 def scale_data(
     df: pd.DataFrame,
-    target_col: str = "Target_Log_Return",
+    target_col: str = "Target",
 ) -> Tuple[pd.DataFrame, Dict]:
     """
-    Fit and apply scalers to the feature DataFrame.
+    Scale ALL numeric feature columns (including the target) with a single
+    MinMaxScaler(0, 1), exactly as in the LSTM_CodeTrading_1.ipynb notebook.
 
-    Scaling strategy (all scalers fitted on the provided df — caller must pass
-    only the TRAIN split to avoid data leakage):
+    Why a single scaler?
+      The notebook scales every column — raw prices, indicators, AND the target
+      — together.  This preserves the relative magnitude relationships between
+      price-level features (Open, High, Low, Close, EMA) and the target
+      (Close - Open deviation), which are all in the same price-dollar space.
+      A separate target scaler would distort these relationships.
 
-      MinMaxScaler(0,1)  → bounded indicators (RSI, BB %B, log returns, LRS)
-      StandardScaler     → unbounded price indicators (MACD, ATR) + volume cols
-      StandardScaler     → target log return (independent scaler, needed for
-                           inverse-transforming predictions at inference time)
+    The 'target' key in the returned scalers dict is a view onto the same
+    MinMaxScaler so that inference code can call
+        scalers['target'].inverse_transform(pred)
+    without changes.
 
     Args:
-        df:         Feature DataFrame produced by engineer_features().
-        target_col: Name of the prediction target column.
+        df:         Feature DataFrame from engineer_features() (train split only).
+        target_col: Column holding the regression target (default: "Target").
 
     Returns:
-        (scaled_df, scalers) where scalers is a dict with keys:
-            'minmax'   → fitted MinMaxScaler
-            'standard' → fitted StandardScaler for price indicators + volume
-            'target'   → fitted StandardScaler for the target variable
+        (scaled_df, scalers) where scalers is:
+            {'minmax': MinMaxScaler,   # fitted on ALL columns
+             'target': MinMaxScaler}   # same object — for inverse_transform
     """
     df = df.copy()
 
-    scalers: Dict = {}
+    # Scale every numeric column (TargetClass is int 0/1 and also scales fine)
+    sc = MinMaxScaler(feature_range=(0, 1))
+    df[df.columns] = sc.fit_transform(df)
 
-    # ── MinMax features ───────────────────────────────────────
-    mm_cols = [c for c in MINMAX_FEATURES if c in df.columns]
-    if mm_cols:
-        scalers["minmax"] = MinMaxScaler(feature_range=(0, 1))
-        df[mm_cols] = scalers["minmax"].fit_transform(df[mm_cols])
-
-    # ── Standard price-indicator + volume features ─────────────
-    std_cols = [c for c in PRICE_INDICATOR_FEATURES + VOLUME_FEATURES if c in df.columns]
-    if std_cols:
-        scalers["standard"] = StandardScaler()
-        df[std_cols] = scalers["standard"].fit_transform(df[std_cols])
-
-    # ── Target variable (independent StandardScaler) ───────────
-    scalers["target"] = StandardScaler()
-    df[[target_col]] = scalers["target"].fit_transform(df[[target_col]])
+    scalers: Dict = {
+        "minmax": sc,
+        "target": sc,   # same object; inference calls scalers['target'].inverse_transform
+    }
 
     logger.info(
-        "Scaled: %d MinMax cols, %d Standard cols, target='%s'",
-        len(mm_cols),
-        len(std_cols),
-        target_col,
+        "Scaled %d columns with MinMaxScaler (including target='%s')",
+        len(df.columns), target_col,
     )
     return df, scalers
 
@@ -268,20 +386,24 @@ class FinancialDataset(Dataset):
         self,
         df: pd.DataFrame,
         lookback: int = 60,
-        target_col: str = "Target_Log_Return",
+        target_col: str = "Target",
     ) -> None:
         self.lookback = lookback
-        # Separate features and targets as contiguous numpy arrays
-        self.features = df.drop(columns=[target_col]).values.astype(np.float32)
-        self.targets = df[target_col].values.astype(np.float32)
+        # TargetClass is kept in df but excluded from both X and y;
+        # it can be used for post-hoc classification metrics externally.
+        exclude = {target_col, "TargetClass"}
+        feature_cols = [c for c in df.columns if c not in exclude]
+
+        self.features = df[feature_cols].values.astype(np.float32)
+        self.targets  = df[target_col].values.astype(np.float32)
 
     def __len__(self) -> int:
-        # Each sample needs lookback rows of features + 1 target row ahead
+        # Each sample needs `lookback` rows of features + 1 target row ahead
         return len(self.features) - self.lookback
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        x = self.features[idx : idx + self.lookback]          # (lookback, n_features)
-        y = self.targets[idx + self.lookback]                  # scalar — next candle
+        x = self.features[idx : idx + self.lookback]   # (lookback, n_features)
+        y = self.targets[idx + self.lookback]           # scalar — next candle deviation
         return (
             torch.from_numpy(x),
             torch.tensor([y], dtype=torch.float32),

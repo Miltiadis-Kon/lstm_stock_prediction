@@ -6,12 +6,16 @@ Architecture:
     └─ takes the LAST hidden state
        └─ Linear(hidden_dim → 1)  → predicted scaled log return
 
-The class inherits PyTorchModelHubMixin so weights can be saved/loaded via
-  model.save_pretrained("artifacts/TradingLSTM")
-  model = TradingLSTM.from_pretrained("artifacts/TradingLSTM")
+Save / Load (no safetensors dependency required):
+    model.save_pretrained("artifacts/TradingLSTM")  → writes pytorch_model.pt + config.json
+    model = TradingLSTM.from_pretrained("artifacts/TradingLSTM")
 """
 
 from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -20,7 +24,7 @@ from huggingface_hub import PyTorchModelHubMixin
 
 class TradingLSTM(nn.Module, PyTorchModelHubMixin):
     """
-    LSTM regression model for predicting the next 5-minute log return.
+    LSTM regression model for predicting the next-candle log return.
 
     Args:
         input_dim:  Number of input features (determined at runtime from the dataset).
@@ -38,6 +42,14 @@ class TradingLSTM(nn.Module, PyTorchModelHubMixin):
         dropout: float = 0.2,
     ) -> None:
         super().__init__()
+
+        # Store so _save_pretrained / _from_pretrained can reconstruct the model
+        self._config = {
+            "input_dim": input_dim,
+            "hidden_dim": hidden_dim,
+            "num_layers": num_layers,
+            "dropout": dropout,
+        }
 
         self.lstm = nn.LSTM(
             input_size=input_dim,
@@ -58,10 +70,43 @@ class TradingLSTM(nn.Module, PyTorchModelHubMixin):
         Returns:
             Predicted scaled log returns of shape (batch_size, 1).
         """
-        # lstm_out: (batch, seq_len, hidden_dim)
-        lstm_out, _ = self.lstm(x)
+        lstm_out, _ = self.lstm(x)          # (batch, seq_len, hidden_dim)
+        last_hidden  = lstm_out[:, -1, :]   # take final timestep
+        return self.fc(last_hidden)          # (batch, 1)
 
-        # Take the output at the final time step only
-        last_hidden = lstm_out[:, -1, :]     # (batch, hidden_dim)
+    # ──────────────────────────────────────────────────────────
+    # HuggingFace Hub Mixin — plain torch.save (no safetensors)
+    # ──────────────────────────────────────────────────────────
 
-        return self.fc(last_hidden)           # (batch, 1)
+    def _save_pretrained(self, save_directory: Path) -> None:  # type: ignore[override]
+        """Persist weights + config without requiring the safetensors package."""
+        save_directory = Path(save_directory)
+        save_directory.mkdir(parents=True, exist_ok=True)
+
+        # Weights
+        torch.save(self.state_dict(), save_directory / "pytorch_model.pt")
+        # Architecture config (needed to reconstruct on load)
+        with open(save_directory / "config.json", "w") as f:
+            json.dump(self._config, f, indent=2)
+
+    @classmethod
+    def _from_pretrained(  # type: ignore[override]
+        cls,
+        model_id: str,
+        *,
+        map_location: Optional[str] = None,
+        **kwargs,
+    ) -> "TradingLSTM":
+        """Load weights + config saved by _save_pretrained."""
+        model_dir = Path(model_id)
+        with open(model_dir / "config.json") as f:
+            config = json.load(f)
+
+        model = cls(**config)
+        state_dict = torch.load(
+            model_dir / "pytorch_model.pt",
+            map_location=map_location or "cpu",
+            weights_only=True,   # safe load (PyTorch >= 2.0)
+        )
+        model.load_state_dict(state_dict)
+        return model

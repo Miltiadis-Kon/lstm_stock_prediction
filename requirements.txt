@@ -1,0 +1,8 @@
+torch
+pandas
+numpy
+matplotlib
+yfinance
+pandas_ta
+scikit-learn
+huggingface_hub

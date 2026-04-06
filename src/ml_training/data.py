@@ -245,7 +245,7 @@ def fetch_and_align_data(
 # 2. Feature Engineering
 # ──────────────────────────────────────────────────────────────
 
-def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+def engineer_features(df: pd.DataFrame, is_training: bool = True) -> pd.DataFrame:
     """
     Compute technical indicators and the prediction target.
 
@@ -262,7 +262,10 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         over the original notebook).
 
     Args:
-        df: Output of fetch_and_align_data().
+        df:          Output of fetch_and_align_data().
+        is_training: If True, drops the final row where Target is NaN. If False
+                     (inference), fills the final Target with 0.0 to keep the
+                     row so we can predict from it.
 
     Returns:
         pd.DataFrame ready for scale_data(), with columns:
@@ -297,8 +300,12 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     drop_cols = ["Close_index", "Volume_target", "Volume_index"]
     df.drop(columns=drop_cols, inplace=True, errors="ignore")
 
-    # Drop warm-up NaN rows (EMA_150 needs 150 rows) + the last row
-    # whose Target is NaN (shift(-1) on the final candle)
+    # Drop warm-up NaN rows (EMA_150 needs 150 rows)
+    # If inferencing (is_training=False), we MUST keep the last row
+    # (where Target is NaN because the next candle hasn't occurred).
+    if not is_training and len(df) > 0:
+        df.iloc[-1, df.columns.get_loc("Target")] = 0.0
+        df.iloc[-1, df.columns.get_loc("TargetClass")] = 0
     df.dropna(inplace=True)
 
     logger.info("Feature matrix: %d rows × %d columns", len(df), len(df.columns))
